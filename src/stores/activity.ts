@@ -1118,82 +1118,90 @@ export const useActivityStore = defineStore('activity', {
       this.progress_add(periods.length);
 
       const loading = this.query_options;
-      const signal = getClient().controller.signal;
-      let cancelled = false;
-      signal.onabort = () => {
-        cancelled = true;
-        console.debug('Request aborted');
-      };
+      const client = getClient();
+      const signal = client.controller.signal;
 
-      // Query one period at a time, to avoid timeout on slow queries
-      let data = [];
-      for (const period of periods) {
-        // Not stable
-        //signal.throwIfAborted();
-        if (cancelled) {
-          throw signal['reason'] || 'unknown reason';
-        }
-        this.progress_tick();
-
-        // Only query periods with known data from AFK bucket
-        if (dontQueryInactive && this.active.events.length > 0) {
-          const start = new Date(period.split('/')[0]);
-          const end = new Date(period.split('/')[1]);
-
-          // Retrieve active time in period
-          const period_activity = this.active.events.find((e: IEvent) => {
-            return start < new Date(e.timestamp) && new Date(e.timestamp) < end;
+      // Prefer ScreenTime bucket over Android watcher for consistency with query_android
+      const iosBucketForCategory = this.buckets.android.find((id: string) =>
+        id.startsWith('aw-import-screentime')
+      );
+      const iosOrAndroidBucket = iosBucketForCategory || this.buckets.android[0];
+      const isAndroid = iosOrAndroidBucket !== undefined;
+      // ScreenTime (iOS) buckets carry a "title" key; aw-watcher-android buckets do not.
+      // Pass isIos so canonicalEvents uses the correct merge keys and titles are preserved.
+      const isIosForCategory = !!iosBucketForCategory;
+      const categories = useCategoryStore().classes_for_query;
+      // TODO: Clean up call, pass QueryParams in fullDesktopQuery as well
+      // TODO: Unify QueryOptions and QueryParams
+      const query = multideviceParams
+        ? queries.categoryQuery(multideviceParams)
+        : queries.categoryQuery({
+            bid_browsers: this.buckets.browser,
+            bid_stopwatch:
+              include_stopwatch && this.buckets.stopwatch.length > 0
+                ? this.buckets.stopwatch[0]
+                : undefined,
+            categories,
+            filter_categories,
+            filter_afk,
+            // Same active-time definition as the category totals (fullDesktopQuery).
+            include_audible,
+            always_active_pattern,
+            ...(isAndroid
+              ? {
+                  bid_android: iosOrAndroidBucket,
+                  isIos: isIosForCategory,
+                }
+              : {
+                  bid_afk: this.buckets.afk[0],
+                  bid_window: this.buckets.window[0],
+                }),
           });
 
-          // Check if there was active time
-          if (!(period_activity && period_activity.duration > 0)) {
-            data = data.concat([{ cat_events: [] }]);
-            continue;
+      // Requests are dispatched with up to DESKTOP_QUERY_CONCURRENCY in flight
+      // at once rather than one at a time (same reasoning as queryDesktopPeriods).
+      const wallStart = performance.now();
+      const results = await mapConcurrent(
+        periods,
+        DESKTOP_QUERY_CONCURRENCY,
+        async period => {
+          if (signal.aborted) {
+            throw signal['reason'] || 'unknown reason';
           }
-        }
+          this.progress_tick();
 
-        // Prefer ScreenTime bucket over Android watcher for consistency with query_android
-        const iosBucketForCategory = this.buckets.android.find((id: string) =>
-          id.startsWith('aw-import-screentime')
-        );
-        const iosOrAndroidBucket = iosBucketForCategory || this.buckets.android[0];
-        const isAndroid = iosOrAndroidBucket !== undefined;
-        // ScreenTime (iOS) buckets carry a "title" key; aw-watcher-android buckets do not.
-        // Pass isIos so canonicalEvents uses the correct merge keys and titles are preserved.
-        const isIosForCategory = !!iosBucketForCategory;
-        const categories = useCategoryStore().classes_for_query;
-        // TODO: Clean up call, pass QueryParams in fullDesktopQuery as well
-        // TODO: Unify QueryOptions and QueryParams
-        const query = multideviceParams
-          ? queries.categoryQuery(multideviceParams)
-          : queries.categoryQuery({
-              bid_browsers: this.buckets.browser,
-              bid_stopwatch:
-                include_stopwatch && this.buckets.stopwatch.length > 0
-                  ? this.buckets.stopwatch[0]
-                  : undefined,
-              categories,
-              filter_categories,
-              filter_afk,
-              // Same active-time definition as the category totals (fullDesktopQuery).
-              include_audible,
-              always_active_pattern,
-              ...(isAndroid
-                ? {
-                    bid_android: iosOrAndroidBucket,
-                    isIos: isIosForCategory,
-                  }
-                : {
-                    bid_afk: this.buckets.afk[0],
-                    bid_window: this.buckets.window[0],
-                  }),
+          // Only query periods with known data from AFK bucket
+          if (dontQueryInactive && this.active.events.length > 0) {
+            const start = new Date(period.split('/')[0]);
+            const end = new Date(period.split('/')[1]);
+
+            // Retrieve active time in period
+            const period_activity = this.active.events.find((e: IEvent) => {
+              return start < new Date(e.timestamp) && new Date(e.timestamp) < end;
             });
-        const result = await getClient().query([period], query, {
-          verbose: true,
-          name: 'categoryQuery',
-        });
-        data = data.concat(result);
+
+            // Check if there was active time
+            if (!(period_activity && period_activity.duration > 0)) {
+              return { result: { cat_events: [] }, ms: 0 };
+            }
+          }
+
+          const requestStart = performance.now();
+          const [result] = await client.query([period], query, {
+            verbose: true,
+            name: 'categoryQuery',
+          });
+          return { result, ms: performance.now() - requestStart };
+        }
+      );
+      if (periods.length > 0) {
+        logQueryTiming(
+          'categoryQuery',
+          periods.map((period, i) => ({ period, ms: results[i].ms })),
+          performance.now() - wallStart
+        );
       }
+      const data = results.map(r => r.result);
 
       // Zip periods
       let by_period = _.zipObject(periods, data);

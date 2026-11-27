@@ -203,6 +203,47 @@ describe('activity store', () => {
     });
   });
 
+  describe('query_category_time_by_period', () => {
+    afterEach(() => jest.restoreAllMocks());
+
+    const timeperiod = { start: '2026-01-01T00:00:00+00:00', length: [10, 'days'] as const };
+
+    test('dispatches period requests concurrently, not one at a time', async () => {
+      activityStore.buckets.window = ['aw-watcher-window_test'];
+      activityStore.buckets.afk = ['aw-watcher-afk_test'];
+      let inFlight = 0;
+      let maxInFlight = 0;
+      jest.spyOn(getClient(), 'query').mockImplementation(async periods => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise(r => setTimeout(r, 5));
+        inFlight--;
+        return periods.map(() => ({ cat_events: [] }));
+      });
+
+      await activityStore.query_category_time_by_period({ host: 'test', timeperiod });
+
+      expect(maxInFlight).toBeGreaterThan(1);
+      expect(Object.keys(activityStore.category.by_period)).toHaveLength(10);
+    });
+
+    test('logs per-period timing after the batch completes', async () => {
+      activityStore.buckets.window = ['aw-watcher-window_test'];
+      activityStore.buckets.afk = ['aw-watcher-afk_test'];
+      jest.spyOn(getClient(), 'query').mockResolvedValue([{ cat_events: [] }]);
+      const logSpy = jest.spyOn(queryTiming, 'logQueryTiming').mockImplementation(() => {});
+
+      await activityStore.query_category_time_by_period({ host: 'test', timeperiod });
+
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      const [name, rows, wallMs] = logSpy.mock.calls[0];
+      expect(name).toBe('categoryQuery');
+      expect(rows).toHaveLength(10);
+      expect(rows.every(r => typeof r.ms === 'number' && r.ms >= 0)).toBe(true);
+      expect(typeof wallMs).toBe('number');
+    });
+  });
+
   describe('query_browser_only', () => {
     afterEach(() => {
       jest.restoreAllMocks();
