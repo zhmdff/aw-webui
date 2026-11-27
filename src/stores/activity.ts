@@ -24,6 +24,7 @@ import { useBucketsStore } from '~/stores/buckets';
 import { useCategoryStore } from '~/stores/categories';
 
 import { getClient } from '~/util/awclient';
+import { mapConcurrent } from '~/util/concurrency';
 import {
   buildMultideviceHostParams,
   eligibleMultideviceHosts,
@@ -77,12 +78,17 @@ function scoreCategories(events: IEvent[]): IEvent[] {
 }
 
 /**
- * One day at a time, same reason as query_category_time_by_period.
- * Axios timeout is per request (default 30s). Measured 2026-08-28 on a
- * 31 MB / 4-month aw-server: July as one TIMEINTERVAL 0.95s vs max daily
- * 0.098s; 31-day sequential wall 0.99s. See desktopQuerySplit.ts.
+ * One request per day, same reason as query_category_time_by_period. Axios
+ * timeout is per request (default 30s). Measured 2026-08-28 on a 31 MB /
+ * 4-month aw-server: July as one TIMEINTERVAL 0.95s vs max daily 0.098s;
+ * 31-day sequential wall 0.99s. See desktopQuerySplit.ts.
+ *
+ * Requests are dispatched with up to DESKTOP_QUERY_CONCURRENCY in flight at
+ * once rather than one at a time: each day's request is already small and
+ * independently timeout-safe, so there is no reason to pay N sequential
+ * round-trips for N independent days.
  */
-async function queryDesktopPeriods(
+export async function queryDesktopPeriods(
   periods: string[],
   query: string[],
   name: string,
@@ -90,17 +96,19 @@ async function queryDesktopPeriods(
 ): Promise<{ merged: FullDesktopQueryResult; chunks: [string, FullDesktopQueryResult][] }> {
   const client = getClient();
   const signal = client.controller.signal;
-  const chunks: [string, FullDesktopQueryResult][] = [];
-  for (const period of periods) {
-    if (signal.aborted) {
-      throw signal['reason'] || 'unknown reason';
+  const results = await mapConcurrent(
+    periods,
+    DESKTOP_QUERY_CONCURRENCY,
+    async (period): Promise<[string, FullDesktopQueryResult] | null> => {
+      if (signal.aborted) {
+        throw signal['reason'] || 'unknown reason';
+      }
+      const data = await client.query([period], query, { name, verbose: true });
+      if (onProgress) onProgress();
+      return data && data[0] ? [period, data[0]] : null;
     }
-    const data = await client.query([period], query, { name, verbose: true });
-    if (data && data[0]) {
-      chunks.push([period, data[0]]);
-    }
-    if (onProgress) onProgress();
-  }
+  );
+  const chunks = results.filter((r): r is [string, FullDesktopQueryResult] => r !== null);
   return { merged: mergeFullDesktopResults(chunks.map(([, r]) => r)), chunks };
 }
 
@@ -182,6 +190,12 @@ export function applyScreentimeNames(events: IEvent[], bundleIdToName: Record<st
 // period (editor, Android). Only long periods (e.g. All time) get split.
 const EDITOR_MAX_DAYS_PER_REQUEST = 366;
 const ANDROID_MAX_DAYS_PER_REQUEST = 92;
+
+// How many of a long range's per-day requests may be in flight at once.
+// Each request is already bounded to stay well under the server's request
+// timeout (see desktopQuerySplit.ts); running several concurrently just
+// avoids paying N sequential round-trips for N independent days.
+const DESKTOP_QUERY_CONCURRENCY = 5;
 
 // Per-chunk limit when a query is split: items outside one chunk's top 100
 // can still be in the overall top 100 once summed, so over-fetch and cut

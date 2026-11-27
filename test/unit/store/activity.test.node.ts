@@ -1,6 +1,6 @@
 import { setActivePinia, createPinia } from 'pinia';
 
-import { chunkPeriodsBySpan, useActivityStore } from '~/stores/activity';
+import { chunkPeriodsBySpan, queryDesktopPeriods, useActivityStore } from '~/stores/activity';
 import { useCategoryStore } from '~/stores/categories';
 import { createClient, getClient } from '~/util/awclient';
 
@@ -105,6 +105,80 @@ describe('activity store', () => {
       [periods[3]], // longer than maxDays on its own, still sent
     ]);
     expect(chunkPeriodsBySpan([])).toEqual([]);
+  });
+
+  describe('queryDesktopPeriods', () => {
+    afterEach(() => jest.restoreAllMocks());
+
+    test('dispatches period requests concurrently, not one at a time', async () => {
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const periods = ['2026-01-01/2026-01-02', '2026-01-02/2026-01-03', '2026-01-03/2026-01-04'];
+      jest.spyOn(getClient(), 'query').mockImplementation(async ([period]) => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise(r => setTimeout(r, 5));
+        inFlight--;
+        return [{ window: { cat_events: [{ timestamp: period, duration: 1, data: {} }] } }];
+      });
+      const { chunks } = await queryDesktopPeriods(periods, ['query'], 'test');
+      expect(maxInFlight).toBeGreaterThan(1);
+      expect(chunks.map(([p]) => p).sort()).toEqual([...periods].sort());
+    });
+
+    test('a single period behaves exactly as before', async () => {
+      const querySpy = jest
+        .spyOn(getClient(), 'query')
+        .mockResolvedValue([{ window: { duration: 42 } }]);
+      const { merged } = await queryDesktopPeriods(['2026-01-01/2026-01-02'], ['query'], 'test');
+      expect(querySpy).toHaveBeenCalledTimes(1);
+      expect(merged.window?.duration).toEqual(42);
+    });
+
+    test('an empty periods array resolves without calling the client', async () => {
+      const querySpy = jest.spyOn(getClient(), 'query');
+      const { merged, chunks } = await queryDesktopPeriods([], ['query'], 'test');
+      expect(querySpy).not.toHaveBeenCalled();
+      expect(chunks).toEqual([]);
+      expect(merged.window?.duration).toEqual(0);
+    });
+
+    test('rejects the whole call when one period fails, without starting unrelated extra work', async () => {
+      jest.spyOn(getClient(), 'query').mockImplementation(async ([period]) => {
+        if ((period as string).startsWith('2026-01-02')) throw new Error('server error');
+        return [{ window: { duration: 1 } }];
+      });
+      await expect(
+        queryDesktopPeriods(
+          ['2026-01-01/2026-01-02', '2026-01-02/2026-01-03', '2026-01-03/2026-01-04'],
+          ['query'],
+          'test'
+        )
+      ).rejects.toThrow('server error');
+    });
+
+    test('stops starting new requests once aborted', async () => {
+      const client = getClient();
+      let calls = 0;
+      jest.spyOn(client, 'query').mockImplementation(async () => {
+        calls++;
+        client.abort(); // simulate the user navigating away mid-load
+        return [{ window: { duration: 1 } }];
+      });
+      await expect(
+        queryDesktopPeriods(
+          [
+            '2026-01-01/2026-01-02',
+            '2026-01-02/2026-01-03',
+            '2026-01-03/2026-01-04',
+            '2026-01-04/2026-01-05',
+          ],
+          ['query'],
+          'test'
+        )
+      ).rejects.toBeTruthy();
+      expect(calls).toBeLessThan(4);
+    });
   });
 
   describe('query_browser_only', () => {
