@@ -89,6 +89,8 @@ function scoreCategories(events: IEvent[]): IEvent[] {
  * independently timeout-safe, so there is no reason to pay N sequential
  * round-trips for N independent days.
  */
+const DESKTOP_QUERY_CONCURRENCY = 5;
+
 export async function queryDesktopPeriods(
   periods: string[],
   query: string[],
@@ -191,12 +193,6 @@ export function applyScreentimeNames(events: IEvent[], bundleIdToName: Record<st
 // period (editor, Android). Only long periods (e.g. All time) get split.
 const EDITOR_MAX_DAYS_PER_REQUEST = 366;
 const ANDROID_MAX_DAYS_PER_REQUEST = 92;
-
-// How many of a long range's per-day requests may be in flight at once.
-// Each request is already bounded to stay well under the server's request
-// timeout (see desktopQuerySplit.ts); running several concurrently just
-// avoids paying N sequential round-trips for N independent days.
-const DESKTOP_QUERY_CONCURRENCY = 5;
 
 // Per-chunk limit when a query is split: items outside one chunk's top 100
 // can still be in the overall top 100 once summed, so over-fetch and cut

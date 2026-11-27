@@ -29,8 +29,8 @@ static/logo.%: media/logo/logo.%
 	@mkdir -p static
 	cp $< $@
 
-node_modules/: package-lock.json
-	npm ci
+node_modules/: pnpm-lock.yaml
+	pnpm install --frozen-lockfile
 
 uninstall:
 	rm -r node_modules/
