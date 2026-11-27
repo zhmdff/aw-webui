@@ -25,6 +25,7 @@ import { useCategoryStore } from '~/stores/categories';
 
 import { getClient } from '~/util/awclient';
 import { mapConcurrent } from '~/util/concurrency';
+import { logQueryTiming } from '~/util/queryTiming';
 import {
   buildMultideviceHostParams,
   eligibleMultideviceHosts,
@@ -99,19 +100,31 @@ export async function queryDesktopPeriods(
 ): Promise<{ merged: FullDesktopQueryResult; chunks: [string, FullDesktopQueryResult][] }> {
   const client = getClient();
   const signal = client.controller.signal;
+  const wallStart = performance.now();
   const results = await mapConcurrent(
     periods,
     DESKTOP_QUERY_CONCURRENCY,
-    async (period): Promise<[string, FullDesktopQueryResult] | null> => {
+    async (period): Promise<{ chunk: [string, FullDesktopQueryResult] | null; ms: number }> => {
       if (signal.aborted) {
         throw signal['reason'] || 'unknown reason';
       }
+      const requestStart = performance.now();
       const data = await client.query([period], query, { name, verbose: true });
+      const ms = performance.now() - requestStart;
       if (onProgress) onProgress();
-      return data && data[0] ? [period, data[0]] : null;
+      return { chunk: data && data[0] ? [period, data[0]] : null, ms };
     }
   );
-  const chunks = results.filter((r): r is [string, FullDesktopQueryResult] => r !== null);
+  if (periods.length > 0) {
+    logQueryTiming(
+      name,
+      periods.map((period, i) => ({ period, ms: results[i].ms })),
+      performance.now() - wallStart
+    );
+  }
+  const chunks = results
+    .map(r => r.chunk)
+    .filter((r): r is [string, FullDesktopQueryResult] => r !== null);
   return { merged: mergeFullDesktopResults(chunks.map(([, r]) => r)), chunks };
 }
 

@@ -3,6 +3,7 @@ import { setActivePinia, createPinia } from 'pinia';
 import { chunkPeriodsBySpan, queryDesktopPeriods, useActivityStore } from '~/stores/activity';
 import { useCategoryStore } from '~/stores/categories';
 import { createClient, getClient } from '~/util/awclient';
+import * as queryTiming from '~/util/queryTiming';
 
 describe('activity store', () => {
   setActivePinia(createPinia());
@@ -109,6 +110,27 @@ describe('activity store', () => {
 
   describe('queryDesktopPeriods', () => {
     afterEach(() => jest.restoreAllMocks());
+
+    test('logs per-period timing after the batch completes', async () => {
+      const periods = ['2026-01-01/2026-01-02', '2026-01-02/2026-01-03'];
+      jest.spyOn(getClient(), 'query').mockResolvedValue([{ window: { duration: 1 } }]);
+      const logSpy = jest.spyOn(queryTiming, 'logQueryTiming').mockImplementation(() => {});
+
+      await queryDesktopPeriods(periods, ['query'], 'test-timing');
+
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      const [name, rows, wallMs] = logSpy.mock.calls[0];
+      expect(name).toBe('test-timing');
+      expect(rows.map(r => r.period).sort()).toEqual([...periods].sort());
+      expect(rows.every(r => typeof r.ms === 'number' && r.ms >= 0)).toBe(true);
+      expect(typeof wallMs).toBe('number');
+    });
+
+    test('does not log timing for an empty periods array', async () => {
+      const logSpy = jest.spyOn(queryTiming, 'logQueryTiming').mockImplementation(() => {});
+      await queryDesktopPeriods([], ['query'], 'test-timing');
+      expect(logSpy).not.toHaveBeenCalled();
+    });
 
     test('dispatches period requests concurrently, not one at a time', async () => {
       let inFlight = 0;
