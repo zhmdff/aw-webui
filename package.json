@@ -154,5 +154,14 @@
     "serialize-javascript": "^7.0.5",
     "webpack-dev-server": "^5.2.4",
     "cross-spawn": "^7.0.6"
+  },
+  "allowScripts": {
+    "@parcel/watcher@2.5.6": true,
+    "vue-demi@0.14.10": true,
+    "bootstrap-vue@2.23.1": true,
+    "core-js@3.48.0": true,
+    "es5-ext@0.10.64": true,
+    "esbuild@0.28.1": true,
+    "yorkie@2.0.0": true
   }
 }
