@@ -42,21 +42,22 @@ test('ensure_category_history loads skipped history once', async () => {
   await store.ensure_loaded({ ...options, include_category_history: false });
   expect(query).not.toHaveBeenCalled();
   await store.ensure_category_history();
-  // One query per day
-  expect(query).toHaveBeenCalledTimes(2);
+  // Both days batch into one request
+  expect(query).toHaveBeenCalledTimes(1);
+  expect(query.mock.calls[0][0]).toHaveLength(2);
   expect(store.category.by_period).not.toBeNull();
   expect(store.progress).toBeNull();
   // Already loaded for this query
   await store.ensure_category_history();
-  expect(query).toHaveBeenCalledTimes(2);
+  expect(query).toHaveBeenCalledTimes(1);
 });
 
 test('concurrent ensure_category_history calls share one request', async () => {
   const { store, query, options } = setup();
   await store.ensure_loaded({ ...options, include_category_history: false });
   await Promise.all([store.ensure_category_history(), store.ensure_category_history()]);
-  // One query per day, not per call
-  expect(query).toHaveBeenCalledTimes(2);
+  // One batched request total, not one per call
+  expect(query).toHaveBeenCalledTimes(1);
 });
 
 test('ensure_category_history leaves history derived from the full query alone', async () => {

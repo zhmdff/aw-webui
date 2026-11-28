@@ -24,39 +24,41 @@ describe('chunked desktop queries keep long-tail entries', () => {
     '%s week view over-fetches with a cap and re-limits after merging',
     async mode => {
       const client = createClient(true);
-      let call = 0;
-      jest.spyOn(client, 'query').mockImplementation(async (_periods: any, query: any) => {
-        const day = call++;
-        expect(limitFrom(query, 'title_events')).toBe(1000);
-        expect(limitFrom(query, 'app_events')).toBe(1000);
-        // Simulated server: 100 day-unique titles at 10s, plus "Common" at 9s every day
-        let titles = Array.from({ length: 100 }, (_v, i) => ({
-          timestamp: '2020-01-06T00:00:00Z',
-          duration: 10,
-          data: { app: 'app', title: `day${day}-title${i}` },
-        }));
-        titles.push({
-          timestamp: '2020-01-06T00:00:00Z',
-          duration: 9,
-          data: { app: 'app', title: 'Common' },
+      const querySpy = jest
+        .spyOn(client, 'query')
+        .mockImplementation(async (periods: any, query: any) => {
+          expect(limitFrom(query, 'title_events')).toBe(1000);
+          expect(limitFrom(query, 'app_events')).toBe(1000);
+          // Simulated server: 100 day-unique titles at 10s, plus "Common" at 9s every day.
+          // A week's periods are batched into a single request now, so the mock
+          // returns one result per requested period, not per call.
+          return (periods as string[]).map((_period, day) => {
+            let titles = Array.from({ length: 100 }, (_v, i) => ({
+              timestamp: '2020-01-06T00:00:00Z',
+              duration: 10,
+              data: { app: 'app', title: `day${day}-title${i}` },
+            }));
+            titles.push({
+              timestamp: '2020-01-06T00:00:00Z',
+              duration: 9,
+              data: { app: 'app', title: 'Common' },
+            });
+            titles = titles.slice(0, limitFrom(query, 'title_events'));
+            return {
+              window: {
+                app_events: [
+                  { timestamp: '2020-01-06T00:00:00Z', duration: 1009, data: { app: 'app' } },
+                ],
+                title_events: titles,
+                cat_events: [],
+                active_events: [],
+                duration: 1009,
+                raw_duration: 1009,
+              },
+              browser: {},
+            };
+          });
         });
-        titles = titles.slice(0, limitFrom(query, 'title_events'));
-        return [
-          {
-            window: {
-              app_events: [
-                { timestamp: '2020-01-06T00:00:00Z', duration: 1009, data: { app: 'app' } },
-              ],
-              title_events: titles,
-              cat_events: [],
-              active_events: [],
-              duration: 1009,
-              raw_duration: 1009,
-            },
-            browser: {},
-          },
-        ];
-      });
       const store = useActivityStore();
       store.buckets.window = ['aw-watcher-window_host'];
       store.buckets.afk = ['aw-watcher-afk_host'];
@@ -83,7 +85,8 @@ describe('chunked desktop queries keep long-tail entries', () => {
       } else {
         await store.query_desktop_full(options);
       }
-      expect(call).toBe(7);
+      expect(querySpy).toHaveBeenCalledTimes(1); // 7 days fit in one batched request
+      expect(querySpy.mock.calls[0][0]).toHaveLength(7);
       const common = (store.window.top_titles || []).find(e => e.data.title === 'Common');
       // True weekly total: 7 * 9 = 63s, the biggest title of the week
       expect(common && common.duration).toBe(63);
