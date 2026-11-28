@@ -111,7 +111,7 @@ describe('activity store', () => {
   describe('queryDesktopPeriods', () => {
     afterEach(() => jest.restoreAllMocks());
 
-    test('logs per-period timing after the batch completes', async () => {
+    test('logs per-chunk timing after the batch completes', async () => {
       const periods = ['2026-01-01/2026-01-02', '2026-01-02/2026-01-03'];
       jest.spyOn(getClient(), 'query').mockResolvedValue([{ window: { duration: 1 } }]);
       const logSpy = jest.spyOn(queryTiming, 'logQueryTiming').mockImplementation(() => {});
@@ -121,7 +121,7 @@ describe('activity store', () => {
       expect(logSpy).toHaveBeenCalledTimes(1);
       const [name, rows, wallMs] = logSpy.mock.calls[0];
       expect(name).toBe('test-timing');
-      expect(rows.map(r => r.period).sort()).toEqual([...periods].sort());
+      expect(rows).toHaveLength(1); // both periods fit in one chunk
       expect(rows.every(r => typeof r.ms === 'number' && r.ms >= 0)).toBe(true);
       expect(typeof wallMs).toBe('number');
     });
@@ -132,20 +132,53 @@ describe('activity store', () => {
       expect(logSpy).not.toHaveBeenCalled();
     });
 
-    test('dispatches period requests concurrently, not one at a time', async () => {
-      let inFlight = 0;
-      let maxInFlight = 0;
+    test('sends all periods in a single batched request when they fit one chunk', async () => {
       const periods = ['2026-01-01/2026-01-02', '2026-01-02/2026-01-03', '2026-01-03/2026-01-04'];
-      jest.spyOn(getClient(), 'query').mockImplementation(async ([period]) => {
-        inFlight++;
-        maxInFlight = Math.max(maxInFlight, inFlight);
-        await new Promise(r => setTimeout(r, 5));
-        inFlight--;
-        return [{ window: { cat_events: [{ timestamp: period, duration: 1, data: {} }] } }];
-      });
+      const querySpy = jest.spyOn(getClient(), 'query').mockImplementation(async requested =>
+        (requested as string[]).map(period => ({
+          window: { cat_events: [{ timestamp: period, duration: 1, data: {} }] },
+        }))
+      );
       const { chunks } = await queryDesktopPeriods(periods, ['query'], 'test');
-      expect(maxInFlight).toBeGreaterThan(1);
+      expect(querySpy).toHaveBeenCalledTimes(1);
+      expect(querySpy.mock.calls[0][0]).toEqual(periods);
       expect(chunks.map(([p]) => p).sort()).toEqual([...periods].sort());
+    });
+
+    test('splits into multiple requests only when periods exceed chunkPeriodsBySpan maxDays', async () => {
+      // Two ~200-day spans: together over the 366-day default, so two chunks.
+      const periods = [
+        '2020-01-01T00:00:00Z/2020-07-19T00:00:00Z',
+        '2020-07-19T00:00:00Z/2021-02-04T00:00:00Z',
+      ];
+      const querySpy = jest
+        .spyOn(getClient(), 'query')
+        .mockImplementation(async requested => (requested as string[]).map(() => ({ window: {} })));
+      await queryDesktopPeriods(periods, ['query'], 'test');
+      expect(querySpy).toHaveBeenCalledTimes(2);
+    });
+
+    test('keeps each period aligned with its own result when batched', async () => {
+      const periods = ['2026-01-01/2026-01-02', '2026-01-02/2026-01-03'];
+      jest.spyOn(getClient(), 'query').mockImplementation(async requested =>
+        (requested as string[]).map(period => ({
+          window: { duration: period === periods[0] ? 1 : 2 },
+        }))
+      );
+      const { chunks } = await queryDesktopPeriods(periods, ['query'], 'test');
+      expect(chunks.find(([p]) => p === periods[0])?.[1].window?.duration).toEqual(1);
+      expect(chunks.find(([p]) => p === periods[1])?.[1].window?.duration).toEqual(2);
+    });
+
+    test('still sends a single period longer than maxDays on its own', async () => {
+      const period = '2020-01-01T00:00:00Z/2022-06-01T00:00:00Z'; // ~2.4 years, over the 366-day default
+      const querySpy = jest
+        .spyOn(getClient(), 'query')
+        .mockResolvedValue([{ window: { duration: 7 } }]);
+      const { merged } = await queryDesktopPeriods([period], ['query'], 'test');
+      expect(querySpy).toHaveBeenCalledTimes(1);
+      expect(querySpy.mock.calls[0][0]).toEqual([period]);
+      expect(merged.window?.duration).toEqual(7);
     });
 
     test('a single period behaves exactly as before', async () => {
@@ -165,41 +198,39 @@ describe('activity store', () => {
       expect(merged.window?.duration).toEqual(0);
     });
 
-    test('rejects the whole call when one period fails, without starting unrelated extra work', async () => {
-      jest.spyOn(getClient(), 'query').mockImplementation(async ([period]) => {
-        if ((period as string).startsWith('2026-01-02')) throw new Error('server error');
-        return [{ window: { duration: 1 } }];
+    test('rejects the whole call when a later chunk fails, without starting further chunks', async () => {
+      const periods = [
+        '2020-01-01T00:00:00Z/2020-07-19T00:00:00Z',
+        '2020-07-19T00:00:00Z/2021-02-04T00:00:00Z',
+        '2021-02-04T00:00:00Z/2021-08-23T00:00:00Z',
+      ];
+      let calls = 0;
+      jest.spyOn(getClient(), 'query').mockImplementation(async requested => {
+        calls++;
+        if (calls === 2) throw new Error('server error');
+        return (requested as string[]).map(() => ({ window: {} }));
       });
-      await expect(
-        queryDesktopPeriods(
-          ['2026-01-01/2026-01-02', '2026-01-02/2026-01-03', '2026-01-03/2026-01-04'],
-          ['query'],
-          'test'
-        )
-      ).rejects.toThrow('server error');
+      await expect(queryDesktopPeriods(periods, ['query'], 'test')).rejects.toThrow(
+        'server error'
+      );
+      expect(calls).toBe(2); // the third chunk never started
     });
 
-    test('stops starting new requests once aborted', async () => {
+    test('stops starting new chunks once aborted', async () => {
+      const periods = [
+        '2020-01-01T00:00:00Z/2020-07-19T00:00:00Z',
+        '2020-07-19T00:00:00Z/2021-02-04T00:00:00Z',
+        '2021-02-04T00:00:00Z/2021-08-23T00:00:00Z',
+      ];
       const client = getClient();
       let calls = 0;
-      jest.spyOn(client, 'query').mockImplementation(async () => {
+      jest.spyOn(client, 'query').mockImplementation(async requested => {
         calls++;
         client.abort(); // simulate the user navigating away mid-load
-        return [{ window: { duration: 1 } }];
+        return (requested as string[]).map(() => ({ window: {} }));
       });
-      await expect(
-        queryDesktopPeriods(
-          [
-            '2026-01-01/2026-01-02',
-            '2026-01-02/2026-01-03',
-            '2026-01-03/2026-01-04',
-            '2026-01-04/2026-01-05',
-          ],
-          ['query'],
-          'test'
-        )
-      ).rejects.toBeTruthy();
-      expect(calls).toBeLessThan(4);
+      await expect(queryDesktopPeriods(periods, ['query'], 'test')).rejects.toBeTruthy();
+      expect(calls).toBeLessThan(3);
     });
   });
 

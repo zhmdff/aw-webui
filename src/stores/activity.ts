@@ -79,19 +79,6 @@ function scoreCategories(events: IEvent[]): IEvent[] {
   });
 }
 
-/**
- * One request per day, same reason as query_category_time_by_period. Axios
- * timeout is per request (default 30s). Measured 2026-08-28 on a 31 MB /
- * 4-month aw-server: July as one TIMEINTERVAL 0.95s vs max daily 0.098s;
- * 31-day sequential wall 0.99s. See desktopQuerySplit.ts.
- *
- * Requests are dispatched with up to DESKTOP_QUERY_CONCURRENCY in flight at
- * once rather than one at a time: each day's request is already small and
- * independently timeout-safe, so there is no reason to pay N sequential
- * round-trips for N independent days.
- */
-const DESKTOP_QUERY_CONCURRENCY = 5;
-
 export async function queryDesktopPeriods(
   periods: string[],
   query: string[],
@@ -101,30 +88,26 @@ export async function queryDesktopPeriods(
   const client = getClient();
   const signal = client.controller.signal;
   const wallStart = performance.now();
-  const results = await mapConcurrent(
-    periods,
-    DESKTOP_QUERY_CONCURRENCY,
-    async (period): Promise<{ chunk: [string, FullDesktopQueryResult] | null; ms: number }> => {
-      if (signal.aborted) {
-        throw signal['reason'] || 'unknown reason';
-      }
-      const requestStart = performance.now();
-      const data = await client.query([period], query, { name, verbose: true });
-      const ms = performance.now() - requestStart;
-      if (onProgress) onProgress();
-      return { chunk: data && data[0] ? [period, data[0]] : null, ms };
+  const timingRows: { period: string; ms: number }[] = [];
+  const chunks: [string, FullDesktopQueryResult][] = [];
+  for (const chunk of chunkPeriodsBySpan(periods)) {
+    if (signal.aborted) {
+      throw signal['reason'] || 'unknown reason';
     }
-  );
-  if (periods.length > 0) {
-    logQueryTiming(
-      name,
-      periods.map((period, i) => ({ period, ms: results[i].ms })),
-      performance.now() - wallStart
-    );
+    const requestStart = performance.now();
+    const data = await client.query(chunk, query, { name, verbose: true });
+    timingRows.push({
+      period: `${chunk[0].split('/')[0]}/${chunk[chunk.length - 1].split('/')[1]}`,
+      ms: performance.now() - requestStart,
+    });
+    chunk.forEach((period, i) => {
+      if (data && data[i]) chunks.push([period, data[i]]);
+      if (onProgress) onProgress();
+    });
   }
-  const chunks = results
-    .map(r => r.chunk)
-    .filter((r): r is [string, FullDesktopQueryResult] => r !== null);
+  if (periods.length > 0) {
+    logQueryTiming(name, timingRows, performance.now() - wallStart);
+  }
   return { merged: mergeFullDesktopResults(chunks.map(([, r]) => r)), chunks };
 }
 
