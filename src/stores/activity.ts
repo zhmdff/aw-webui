@@ -24,7 +24,6 @@ import { useBucketsStore } from '~/stores/buckets';
 import { useCategoryStore } from '~/stores/categories';
 
 import { getClient } from '~/util/awclient';
-import { mapConcurrent } from '~/util/concurrency';
 import { logQueryTiming } from '~/util/queryTiming';
 import {
   buildMultideviceHostParams,
@@ -1141,50 +1140,50 @@ export const useActivityStore = defineStore('activity', {
                 }),
           });
 
-      // Requests are dispatched with up to DESKTOP_QUERY_CONCURRENCY in flight
-      // at once rather than one at a time (same reasoning as queryDesktopPeriods).
       const wallStart = performance.now();
-      const results = await mapConcurrent(
-        periods,
-        DESKTOP_QUERY_CONCURRENCY,
-        async period => {
-          if (signal.aborted) {
-            throw signal['reason'] || 'unknown reason';
-          }
-          this.progress_tick();
+      const resultByPeriod = new Map<string, { cat_events: IEvent[] }>();
+      const toQuery: string[] = [];
+      for (const period of periods) {
+        // Only query periods with known data from AFK bucket
+        if (dontQueryInactive && this.active.events.length > 0) {
+          const start = new Date(period.split('/')[0]);
+          const end = new Date(period.split('/')[1]);
 
-          // Only query periods with known data from AFK bucket
-          if (dontQueryInactive && this.active.events.length > 0) {
-            const start = new Date(period.split('/')[0]);
-            const end = new Date(period.split('/')[1]);
-
-            // Retrieve active time in period
-            const period_activity = this.active.events.find((e: IEvent) => {
-              return start < new Date(e.timestamp) && new Date(e.timestamp) < end;
-            });
-
-            // Check if there was active time
-            if (!(period_activity && period_activity.duration > 0)) {
-              return { result: { cat_events: [] }, ms: 0 };
-            }
-          }
-
-          const requestStart = performance.now();
-          const [result] = await client.query([period], query, {
-            verbose: true,
-            name: 'categoryQuery',
+          // Retrieve active time in period
+          const period_activity = this.active.events.find((e: IEvent) => {
+            return start < new Date(e.timestamp) && new Date(e.timestamp) < end;
           });
-          return { result, ms: performance.now() - requestStart };
+
+          // Check if there was active time
+          if (!(period_activity && period_activity.duration > 0)) {
+            resultByPeriod.set(period, { cat_events: [] });
+            this.progress_tick();
+            continue;
+          }
         }
-      );
-      if (periods.length > 0) {
-        logQueryTiming(
-          'categoryQuery',
-          periods.map((period, i) => ({ period, ms: results[i].ms })),
-          performance.now() - wallStart
-        );
+        toQuery.push(period);
       }
-      const data = results.map(r => r.result);
+
+      const timingRows: { period: string; ms: number }[] = [];
+      for (const chunk of chunkPeriodsBySpan(toQuery)) {
+        if (signal.aborted) {
+          throw signal['reason'] || 'unknown reason';
+        }
+        const requestStart = performance.now();
+        const data = await client.query(chunk, query, { verbose: true, name: 'categoryQuery' });
+        timingRows.push({
+          period: `${chunk[0].split('/')[0]}/${chunk[chunk.length - 1].split('/')[1]}`,
+          ms: performance.now() - requestStart,
+        });
+        chunk.forEach((period, i) => {
+          resultByPeriod.set(period, data[i]);
+          this.progress_tick();
+        });
+      }
+      if (periods.length > 0) {
+        logQueryTiming('categoryQuery', timingRows, performance.now() - wallStart);
+      }
+      const data = periods.map(p => resultByPeriod.get(p));
 
       // Zip periods
       let by_period = _.zipObject(periods, data);

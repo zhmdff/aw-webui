@@ -239,29 +239,47 @@ describe('activity store', () => {
 
     const timeperiod = { start: '2026-01-01T00:00:00+00:00', length: [10, 'days'] as const };
 
-    test('dispatches period requests concurrently, not one at a time', async () => {
+    test('sends all periods in a single batched request', async () => {
       activityStore.buckets.window = ['aw-watcher-window_test'];
       activityStore.buckets.afk = ['aw-watcher-afk_test'];
-      let inFlight = 0;
-      let maxInFlight = 0;
-      jest.spyOn(getClient(), 'query').mockImplementation(async periods => {
-        inFlight++;
-        maxInFlight = Math.max(maxInFlight, inFlight);
-        await new Promise(r => setTimeout(r, 5));
-        inFlight--;
-        return periods.map(() => ({ cat_events: [] }));
-      });
+      const querySpy = jest
+        .spyOn(getClient(), 'query')
+        .mockImplementation(async periods => periods.map(() => ({ cat_events: [] })));
 
       await activityStore.query_category_time_by_period({ host: 'test', timeperiod });
 
-      expect(maxInFlight).toBeGreaterThan(1);
+      expect(querySpy).toHaveBeenCalledTimes(1);
+      expect(querySpy.mock.calls[0][0]).toHaveLength(10);
       expect(Object.keys(activityStore.category.by_period)).toHaveLength(10);
     });
 
-    test('logs per-period timing after the batch completes', async () => {
+    test('skips inactive periods locally without including them in the batched request', async () => {
       activityStore.buckets.window = ['aw-watcher-window_test'];
       activityStore.buckets.afk = ['aw-watcher-afk_test'];
-      jest.spyOn(getClient(), 'query').mockResolvedValue([{ cat_events: [] }]);
+      activityStore.active.events = [
+        { timestamp: '2026-01-01T12:00:00+00:00', duration: 10, data: {} },
+      ];
+      const querySpy = jest
+        .spyOn(getClient(), 'query')
+        .mockImplementation(async periods => periods.map(() => ({ cat_events: [] })));
+
+      await activityStore.query_category_time_by_period({
+        host: 'test',
+        timeperiod,
+        dontQueryInactive: true,
+      });
+
+      // Only 2026-01-01 has recorded activity; the other 9 days resolve locally.
+      expect(querySpy.mock.calls[0][0]).toHaveLength(1);
+      expect(Object.keys(activityStore.category.by_period)).toHaveLength(10);
+    });
+
+    test('logs per-chunk timing after the batch completes', async () => {
+      activityStore.buckets.window = ['aw-watcher-window_test'];
+      activityStore.buckets.afk = ['aw-watcher-afk_test'];
+      jest
+        .spyOn(getClient(), 'query')
+        .mockImplementation(async periods => periods.map(() => ({ cat_events: [] })));
       const logSpy = jest.spyOn(queryTiming, 'logQueryTiming').mockImplementation(() => {});
 
       await activityStore.query_category_time_by_period({ host: 'test', timeperiod });
@@ -269,7 +287,7 @@ describe('activity store', () => {
       expect(logSpy).toHaveBeenCalledTimes(1);
       const [name, rows, wallMs] = logSpy.mock.calls[0];
       expect(name).toBe('categoryQuery');
-      expect(rows).toHaveLength(10);
+      expect(rows).toHaveLength(1); // all 10 days fit in one chunk
       expect(rows.every(r => typeof r.ms === 'number' && r.ms >= 0)).toBe(true);
       expect(typeof wallMs).toBe('number');
     });
